@@ -1,0 +1,10 @@
+build/
+build*/
+bss/
+*.swp
+third_party/
+third_party.tar.gz
+sdk/lib/
+.idea/
+cmake-build-debug/
+.DS_Store
