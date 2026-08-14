@@ -1,12 +1,11 @@
-# LIFE v11
+# LIFE
 
 This repository contains the XQUIC implementation of LIFE, the congestion
 control algorithm accompanying the paper *Tackling the Dynamism Paradox:
 Congestion Control for Ambiguous Signals in LEO Satellite Networks*.
 
 LIFE combines CUBIC-compatible window growth with sender-side loss and RTT
-interpretation for rapidly changing LEO paths. The `v11` tag identifies the
-source version used for the current paper evaluation.
+interpretation for rapidly changing LEO paths.
 
 ## Implementation
 
