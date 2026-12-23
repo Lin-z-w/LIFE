@@ -97,6 +97,21 @@
 #ifndef XQC_LIFE_QUEUE_PERSISTENCE_RTT_MULTIPLIER
 #define XQC_LIFE_QUEUE_PERSISTENCE_RTT_MULTIPLIER 4
 #endif
+#ifndef XQC_LIFE_TRANSITION_REARM_MIN_INTERVAL
+#define XQC_LIFE_TRANSITION_REARM_MIN_INTERVAL 200000
+#endif
+#ifndef XQC_LIFE_TRANSITION_REARM_RTT_MULTIPLIER
+#define XQC_LIFE_TRANSITION_REARM_RTT_MULTIPLIER 2
+#endif
+#ifndef XQC_LIFE_TRANSITION_RETAIN_MIN_INTERVAL
+#define XQC_LIFE_TRANSITION_RETAIN_MIN_INTERVAL 1000000
+#endif
+#ifndef XQC_LIFE_TRANSITION_RETAIN_RTT_MULTIPLIER
+#define XQC_LIFE_TRANSITION_RETAIN_RTT_MULTIPLIER 8
+#endif
+#ifndef XQC_LIFE_TRANSITION_FRESH_RTT_SAMPLES
+#define XQC_LIFE_TRANSITION_FRESH_RTT_SAMPLES 2
+#endif
 #ifndef XQC_LIFE_LOSS_CONFIRMATION_INTERVAL
 #define XQC_LIFE_LOSS_CONFIRMATION_INTERVAL 1000000
 #endif
@@ -117,6 +132,12 @@
 #endif
 #ifndef XQC_LIFE_RTT_REBASE_MIN_SAMPLES
 #define XQC_LIFE_RTT_REBASE_MIN_SAMPLES      8
+#endif
+#ifndef XQC_LIFE_PROFILE_RATE_MIN_INTERVAL
+#define XQC_LIFE_PROFILE_RATE_MIN_INTERVAL   100000
+#endif
+#ifndef XQC_LIFE_PROFILE_UPDATE_INTERVAL
+#define XQC_LIFE_PROFILE_UPDATE_INTERVAL    1000000
 #endif
 
 typedef struct {
@@ -186,17 +207,37 @@ typedef struct xqc_send_ctl_s {
     xqc_usec_t                  life_base_rtt;
     xqc_usec_t                  life_base_rttvar;
     xqc_usec_t                  life_rtt_rebase_started_at;
+    xqc_usec_t                  life_transition_rearm_at;
     xqc_usec_t                  life_rtt_baseline_last_sample_time;
     xqc_usec_t                  life_rtt_baseline_samples[XQC_LIFE_RTT_BASELINE_SAMPLE_CAP];
     uint8_t                     life_rtt_baseline_sample_count;
     uint8_t                     life_rtt_baseline_sample_index;
+    uint32_t                    life_transition_fresh_rtt_samples;
     uint32_t                    life_rtt_rise_count;
     xqc_usec_t                  life_last_loss_time;
     uint32_t                    life_loss_burst_count;
     xqc_bool_t                  life_loss_congestion_active;
     xqc_bool_t                  life_loss_quarantine_active;
+    xqc_bool_t                  life_transition_rearm_pending;
+    xqc_bool_t                  life_transition_rearm_retained;
     xqc_packet_number_t         life_loss_epoch_start_pn;
     xqc_usec_t                  life_loss_congestion_started_at;
+
+    /* Path-scale adaptive profile.  Defaults remain active until ready. */
+    uint64_t                    life_profile_delivered_start;
+    xqc_usec_t                  life_profile_rate_started_at;
+    xqc_usec_t                  life_profile_last_update;
+    uint64_t                    life_delivery_rate_ewma;
+    uint64_t                    life_delivery_rate_peak;
+    uint32_t                    life_profile_rate_samples;
+    xqc_bool_t                  life_adaptive_profile_ready;
+    uint64_t                    life_short_loss_window;
+    uint64_t                    life_long_loss_window;
+    xqc_usec_t                  life_delay_guard;
+    xqc_usec_t                  life_persistent_queue_guard;
+    xqc_usec_t                  life_freeze_delay_guard;
+    xqc_usec_t                  life_cluster_gap;
+    uint32_t                    life_cluster_min_lost;
 
     /* data record - latest rtt */
     uint32_t                    ctl_update_latest_rtt_count;

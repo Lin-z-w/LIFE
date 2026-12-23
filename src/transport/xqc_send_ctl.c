@@ -23,6 +23,10 @@
 #include "src/transport/xqc_datagram.h"
 #include "src/transport/xqc_reinjection.h"
 #include <aqclib_api.h>
+
+static void xqc_send_ctl_life_update_adaptive_profile(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t now);
+
 int 
 xqc_send_ctl_may_remove_unacked_dgram(xqc_connection_t *conn, xqc_packet_out_t *po)
 {
@@ -137,16 +141,34 @@ xqc_send_ctl_create(xqc_path_ctx_t *path)
     send_ctl->life_base_rtt = 0;
     send_ctl->life_base_rttvar = 0;
     send_ctl->life_rtt_rebase_started_at = 0;
+    send_ctl->life_transition_rearm_at = 0;
     send_ctl->life_rtt_baseline_last_sample_time = 0;
     send_ctl->life_rtt_baseline_sample_count = 0;
     send_ctl->life_rtt_baseline_sample_index = 0;
+    send_ctl->life_transition_fresh_rtt_samples = 0;
     send_ctl->life_rtt_rise_count = 0;
     send_ctl->life_last_loss_time = 0;
     send_ctl->life_loss_burst_count = 0;
     send_ctl->life_loss_congestion_active = XQC_FALSE;
     send_ctl->life_loss_quarantine_active = XQC_FALSE;
+    send_ctl->life_transition_rearm_pending = XQC_FALSE;
+    send_ctl->life_transition_rearm_retained = XQC_FALSE;
     send_ctl->life_loss_epoch_start_pn = 0;
     send_ctl->life_loss_congestion_started_at = 0;
+    send_ctl->life_profile_delivered_start = 0;
+    send_ctl->life_profile_rate_started_at = 0;
+    send_ctl->life_profile_last_update = 0;
+    send_ctl->life_delivery_rate_ewma = 0;
+    send_ctl->life_delivery_rate_peak = 0;
+    send_ctl->life_profile_rate_samples = 0;
+    send_ctl->life_adaptive_profile_ready = XQC_FALSE;
+    send_ctl->life_short_loss_window = LOSS_EST_WD;
+    send_ctl->life_long_loss_window = LONG_LOSS_EST_WD;
+    send_ctl->life_delay_guard = DELAY_OFFSET;
+    send_ctl->life_persistent_queue_guard = XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
+    send_ctl->life_freeze_delay_guard = XQC_LIFE_FREEZE_DELAY_GUARD;
+    send_ctl->life_cluster_gap = XQC_LIFE_CLUSTER_GAP;
+    send_ctl->life_cluster_min_lost = XQC_LIFE_CLUSTER_MIN_LOST;
 
     for (size_t i = 0; i < XQC_PNS_N; i++) {
         send_ctl->ctl_largest_acked[i] = XQC_MAX_UINT64_VALUE;
@@ -250,9 +272,11 @@ xqc_send_ctl_reset(xqc_send_ctl_t *send_ctl)
     send_ctl->life_base_rtt = 0;
     send_ctl->life_base_rttvar = 0;
     send_ctl->life_rtt_rebase_started_at = 0;
+    send_ctl->life_transition_rearm_at = 0;
     send_ctl->life_rtt_baseline_last_sample_time = 0;
     send_ctl->life_rtt_baseline_sample_count = 0;
     send_ctl->life_rtt_baseline_sample_index = 0;
+    send_ctl->life_transition_fresh_rtt_samples = 0;
     memset(send_ctl->life_rtt_baseline_samples, 0,
            sizeof(send_ctl->life_rtt_baseline_samples));
     send_ctl->life_rtt_rise_count = 0;
@@ -260,8 +284,24 @@ xqc_send_ctl_reset(xqc_send_ctl_t *send_ctl)
     send_ctl->life_loss_burst_count = 0;
     send_ctl->life_loss_congestion_active = XQC_FALSE;
     send_ctl->life_loss_quarantine_active = XQC_FALSE;
+    send_ctl->life_transition_rearm_pending = XQC_FALSE;
+    send_ctl->life_transition_rearm_retained = XQC_FALSE;
     send_ctl->life_loss_epoch_start_pn = 0;
     send_ctl->life_loss_congestion_started_at = 0;
+    send_ctl->life_profile_delivered_start = 0;
+    send_ctl->life_profile_rate_started_at = 0;
+    send_ctl->life_profile_last_update = 0;
+    send_ctl->life_delivery_rate_ewma = 0;
+    send_ctl->life_delivery_rate_peak = 0;
+    send_ctl->life_profile_rate_samples = 0;
+    send_ctl->life_adaptive_profile_ready = XQC_FALSE;
+    send_ctl->life_short_loss_window = LOSS_EST_WD;
+    send_ctl->life_long_loss_window = LONG_LOSS_EST_WD;
+    send_ctl->life_delay_guard = DELAY_OFFSET;
+    send_ctl->life_persistent_queue_guard = XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
+    send_ctl->life_freeze_delay_guard = XQC_LIFE_FREEZE_DELAY_GUARD;
+    send_ctl->life_cluster_gap = XQC_LIFE_CLUSTER_GAP;
+    send_ctl->life_cluster_min_lost = XQC_LIFE_CLUSTER_MIN_LOST;
 
     for (size_t i = 0; i < XQC_PNS_N; i++) {
         send_ctl->ctl_largest_acked[i] = XQC_MAX_UINT64_VALUE;
@@ -985,6 +1025,8 @@ xqc_send_ctl_on_ack_received(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc
         xqc_send_ctl_update_rtt(send_ctl, &send_ctl->ctl_latest_rtt, ack_info->ack_delay);
     }
 
+    xqc_send_ctl_life_update_adaptive_profile(send_ctl, ack_recv_time);
+
     /* TODO: ECN */
 
     /* spurious loss */
@@ -1151,6 +1193,177 @@ xqc_send_ctl_life_rtt_rebase_active(xqc_send_ctl_t *send_ctl)
     return send_ctl->life_rtt_rebase_started_at != 0;
 }
 
+static uint64_t
+xqc_send_ctl_life_clamp_u64(uint64_t value, uint64_t lower, uint64_t upper)
+{
+    return xqc_min(xqc_max(value, lower), upper);
+}
+
+static xqc_usec_t
+xqc_send_ctl_life_clamp_usec(xqc_usec_t value, xqc_usec_t lower,
+    xqc_usec_t upper)
+{
+    return xqc_min(xqc_max(value, lower), upper);
+}
+
+/*
+ * Estimate the feedback scale of the current path.  Until a non-app-limited
+ * delivery-rate sample and a valid RTT reference are available, the v11
+ * defaults remain in force.  The resulting profile is intentionally bounded
+ * so a transient rate sample cannot create an unbounded control window.
+ */
+static void
+xqc_send_ctl_life_update_adaptive_profile(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t now)
+{
+    if (send_ctl->ctl_cong_callback->xqc_cong_ctl_init_life == NULL) {
+        return;
+    }
+    if (send_ctl->life_adaptive_profile_ready) {
+        return;
+    }
+
+    if (send_ctl->life_profile_rate_started_at == 0) {
+        send_ctl->life_profile_rate_started_at = now;
+        send_ctl->life_profile_delivered_start = send_ctl->ctl_delivered;
+        return;
+    }
+
+    xqc_usec_t rate_interval = xqc_max(
+        (xqc_usec_t)XQC_LIFE_PROFILE_RATE_MIN_INTERVAL,
+        send_ctl->ctl_srtt);
+    if (now < send_ctl->life_profile_rate_started_at + rate_interval) {
+        return;
+    }
+
+    xqc_usec_t elapsed = now - send_ctl->life_profile_rate_started_at;
+    uint64_t delivered = send_ctl->ctl_delivered
+        >= send_ctl->life_profile_delivered_start
+        ? send_ctl->ctl_delivered - send_ctl->life_profile_delivered_start : 0;
+    if (send_ctl->ctl_app_limited == 0 && delivered > 0 && elapsed > 0) {
+        uint64_t delivery_rate = delivered * 1000000 / elapsed;
+        send_ctl->life_profile_rate_samples++;
+        send_ctl->life_delivery_rate_peak = xqc_max(
+            send_ctl->life_delivery_rate_peak, delivery_rate);
+        if (send_ctl->life_delivery_rate_ewma == 0) {
+            send_ctl->life_delivery_rate_ewma = delivery_rate;
+
+        } else {
+            send_ctl->life_delivery_rate_ewma -=
+                send_ctl->life_delivery_rate_ewma >> 3;
+            send_ctl->life_delivery_rate_ewma += delivery_rate >> 3;
+        }
+    }
+    send_ctl->life_profile_rate_started_at = now;
+    send_ctl->life_profile_delivered_start = send_ctl->ctl_delivered;
+
+    xqc_usec_t rtt_ref = send_ctl->life_base_rtt != 0
+        ? send_ctl->life_base_rtt : send_ctl->ctl_minrtt;
+    xqc_usec_t rtt_noise = send_ctl->life_base_rttvar != 0
+        ? send_ctl->life_base_rttvar : send_ctl->ctl_rttvar;
+    if (rtt_ref == 0 || rtt_ref == XQC_MAX_UINT32_VALUE
+        || send_ctl->life_delivery_rate_peak == 0
+        || send_ctl->life_profile_rate_samples < 3)
+    {
+        return;
+    }
+
+    uint64_t profile_rate = send_ctl->life_delivery_rate_peak;
+    uint64_t packets_per_rtt = profile_rate
+        * rtt_ref / 1000000 / XQC_MSS;
+    packets_per_rtt = xqc_max((uint64_t)1, packets_per_rtt);
+    /* Keep loss windows and clustered-loss detection fixed in this final
+     * isolation run; only the RTT/noise-derived delay guard is active. */
+    uint64_t short_window = LOSS_EST_WD;
+    uint64_t long_window = LONG_LOSS_EST_WD;
+
+    /* Guard adaptation may make a path more sensitive, but must not permit
+     * more standing queue than the already validated v11 defaults. */
+    xqc_usec_t queue_fast = xqc_min(
+        xqc_send_ctl_life_clamp_usec(
+            xqc_max(rtt_ref * 2 / 3, rtt_noise * 4), 10000, 40000),
+        (xqc_usec_t)DELAY_OFFSET);
+    xqc_usec_t queue_persistent = xqc_min(
+        queue_fast + xqc_send_ctl_life_clamp_usec(rtt_noise * 2, 5000, 15000),
+        (xqc_usec_t)XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD);
+    xqc_usec_t queue_freeze = xqc_min(
+        queue_fast + xqc_send_ctl_life_clamp_usec(rtt_noise * 4, 15000, 30000),
+        (xqc_usec_t)XQC_LIFE_FREEZE_DELAY_GUARD);
+    /* Keep the clustered-loss detector at the v11 boundary for this
+     * screening ablation; window and delay scaling remain active. */
+    xqc_usec_t cluster_gap = XQC_LIFE_CLUSTER_GAP;
+    uint64_t cluster_min = XQC_LIFE_CLUSTER_MIN_LOST;
+
+    send_ctl->life_short_loss_window = short_window;
+    send_ctl->life_long_loss_window = long_window;
+    send_ctl->life_delay_guard = queue_fast;
+    send_ctl->life_persistent_queue_guard = queue_persistent;
+    send_ctl->life_freeze_delay_guard = queue_freeze;
+    send_ctl->life_cluster_gap = cluster_gap;
+    send_ctl->life_cluster_min_lost = (uint32_t)
+        xqc_send_ctl_life_clamp_u64(cluster_min, XQC_LIFE_CLUSTER_MIN_LOST,
+                                    160);
+    send_ctl->life_adaptive_profile_ready = XQC_TRUE;
+    send_ctl->life_profile_last_update = now;
+
+    xqc_log(send_ctl->ctl_conn->log, XQC_LOG_REPORT,
+        "|life_adaptive_profile|rtt_ref:%ui|rtt_noise:%ui|"
+        "delivery_rate_Bps:%ui|packets_per_rtt:%ui|"
+        "short_window:%ui|long_window:%ui|delay_guard:%ui|"
+        "persistent_guard:%ui|freeze_guard:%ui|cluster_gap:%ui|"
+        "cluster_min_lost:%ud|",
+        rtt_ref, rtt_noise, profile_rate,
+        packets_per_rtt, short_window, long_window, queue_fast,
+        queue_persistent, queue_freeze, cluster_gap,
+        send_ctl->life_cluster_min_lost);
+}
+
+/* A rebase outcome spends a transition-evidence budget before queue-only
+ * reduction or Freeze is allowed to consume the new path estimate. */
+static void
+xqc_send_ctl_life_arm_transition_recovery(xqc_send_ctl_t *send_ctl,
+    xqc_bool_t retained, xqc_usec_t now, xqc_usec_t base_rtt)
+{
+    xqc_usec_t min_interval = retained
+        ? (xqc_usec_t)XQC_LIFE_TRANSITION_RETAIN_MIN_INTERVAL
+        : (xqc_usec_t)XQC_LIFE_TRANSITION_REARM_MIN_INTERVAL;
+    uint32_t multiplier = retained
+        ? XQC_LIFE_TRANSITION_RETAIN_RTT_MULTIPLIER
+        : XQC_LIFE_TRANSITION_REARM_RTT_MULTIPLIER;
+    xqc_usec_t interval = xqc_max(min_interval, base_rtt * multiplier);
+    send_ctl->life_transition_rearm_at = now + interval;
+    send_ctl->life_transition_rearm_pending = XQC_TRUE;
+    send_ctl->life_transition_rearm_retained = retained;
+    send_ctl->life_transition_fresh_rtt_samples = 0;
+    xqc_log(send_ctl->ctl_conn->log, XQC_LOG_REPORT,
+            "|life_transition_rearm:arm|retained:%d|interval:%ui|"
+            "fresh_samples:%ud|base_rtt:%ui|",
+            retained, interval, 0, base_rtt);
+}
+
+static xqc_bool_t
+xqc_send_ctl_life_transition_rearm_ready(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t now)
+{
+    if (!send_ctl->life_transition_rearm_pending) {
+        return XQC_TRUE;
+    }
+    if (now < send_ctl->life_transition_rearm_at
+        || send_ctl->life_transition_fresh_rtt_samples
+           < XQC_LIFE_TRANSITION_FRESH_RTT_SAMPLES)
+    {
+        return XQC_FALSE;
+    }
+    xqc_log(send_ctl->ctl_conn->log, XQC_LOG_REPORT,
+            "|life_transition_rearm:ready|retained:%d|fresh_samples:%ud|",
+            send_ctl->life_transition_rearm_retained,
+            send_ctl->life_transition_fresh_rtt_samples);
+    send_ctl->life_transition_rearm_pending = XQC_FALSE;
+    send_ctl->life_transition_rearm_retained = XQC_FALSE;
+    send_ctl->life_transition_fresh_rtt_samples = 0;
+    return XQC_TRUE;
+}
+
 /* Sample RTT at a bounded rate so a short qdisc transition cannot dominate
  * the baseline window. */
 static void
@@ -1260,8 +1473,25 @@ xqc_send_ctl_life_start_rtt_rebase(xqc_send_ctl_t *send_ctl,
     }
 
     send_ctl->life_rtt_rebase_started_at = now;
+    send_ctl->life_transition_rearm_pending = XQC_FALSE;
+    send_ctl->life_transition_rearm_retained = XQC_FALSE;
+    send_ctl->life_transition_fresh_rtt_samples = 0;
     send_ctl->life_loss_quarantine_active = XQC_TRUE;
     send_ctl->life_persistent_queue_started_at = 0;
+    send_ctl->life_profile_rate_started_at = 0;
+    send_ctl->life_profile_delivered_start = send_ctl->ctl_delivered;
+    send_ctl->life_profile_last_update = 0;
+    send_ctl->life_delivery_rate_ewma = 0;
+    send_ctl->life_delivery_rate_peak = 0;
+    send_ctl->life_profile_rate_samples = 0;
+    send_ctl->life_adaptive_profile_ready = XQC_FALSE;
+    send_ctl->life_short_loss_window = LOSS_EST_WD;
+    send_ctl->life_long_loss_window = LONG_LOSS_EST_WD;
+    send_ctl->life_delay_guard = DELAY_OFFSET;
+    send_ctl->life_persistent_queue_guard = XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
+    send_ctl->life_freeze_delay_guard = XQC_LIFE_FREEZE_DELAY_GUARD;
+    send_ctl->life_cluster_gap = XQC_LIFE_CLUSTER_GAP;
+    send_ctl->life_cluster_min_lost = XQC_LIFE_CLUSTER_MIN_LOST;
     xqc_send_ctl_life_reset_rtt_samples(send_ctl);
     xqc_log(send_ctl->ctl_conn->log, XQC_LOG_REPORT,
             "|life_rtt_rebase:start|base_rtt:%ui|srtt:%ui|minrtt:%ui|",
@@ -1297,6 +1527,7 @@ xqc_send_ctl_life_update_rtt_rebase(xqc_send_ctl_t *send_ctl,
     }
 
     xqc_bool_t stable = rttvar <= XQC_LIFE_STABLE_RTTVAR;
+    xqc_bool_t retained = !stable;
     if (stable || send_ctl->life_base_rtt == 0) {
         send_ctl->life_base_rtt = base_rtt;
         send_ctl->life_base_rttvar = rttvar;
@@ -1325,6 +1556,9 @@ xqc_send_ctl_life_update_rtt_rebase(xqc_send_ctl_t *send_ctl,
                 send_ctl->ctl_largest_acked[pns]);
         }
     }
+
+    xqc_send_ctl_life_arm_transition_recovery(send_ctl, retained, now,
+                                              base_rtt);
 
     xqc_log(send_ctl->ctl_conn->log, XQC_LOG_REPORT,
             "|life_rtt_rebase:%s|samples:%ud|base_rtt:%ui|"
@@ -1423,6 +1657,13 @@ xqc_send_ctl_update_rtt(xqc_send_ctl_t *send_ctl, xqc_usec_t *latest_rtt, xqc_us
         xqc_send_ctl_life_add_rtt_sample(send_ctl, *latest_rtt, now);
         xqc_send_ctl_life_update_stable_rtt_baseline(send_ctl);
 
+        if (send_ctl->life_transition_rearm_pending
+            && send_ctl->life_transition_fresh_rtt_samples
+               < XQC_LIFE_TRANSITION_FRESH_RTT_SAMPLES)
+        {
+            send_ctl->life_transition_fresh_rtt_samples++;
+        }
+
         if (send_ctl->life_prev_srtt == 0) {
             send_ctl->life_rtt_rise_count = 0;
 
@@ -1498,6 +1739,25 @@ xqc_send_ctl_life_reduction_ready(xqc_send_ctl_t *send_ctl,
     xqc_usec_t feedback_interval = xqc_max(
         (xqc_usec_t)XQC_LIFE_REDUCTION_MIN_INTERVAL,
         send_ctl->ctl_srtt * XQC_LIFE_REDUCTION_RTT_MULTIPLIER);
+    return now >= send_ctl->life_last_reduction_time + feedback_interval;
+}
+
+/* Exploratory confidence-budget variant: weak queue evidence waits longer
+ * while concurrent loss+queue evidence can react sooner. */
+static xqc_bool_t
+xqc_send_ctl_life_reduction_ready_with_evidence(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t now, uint32_t evidence_score)
+{
+    if (evidence_score == 0) {
+        return xqc_send_ctl_life_reduction_ready(send_ctl, now);
+    }
+    if (send_ctl->life_last_reduction_time == 0) {
+        return XQC_TRUE;
+    }
+    uint32_t rtt_multiplier = evidence_score >= 2 ? 2 : 6;
+    xqc_usec_t feedback_interval = xqc_max(
+        (xqc_usec_t)XQC_LIFE_REDUCTION_MIN_INTERVAL,
+        send_ctl->ctl_srtt * rtt_multiplier);
     return now >= send_ctl->life_last_reduction_time + feedback_interval;
 }
 
@@ -1637,12 +1897,16 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
     uint64_t loss_epoch_packets = largest_pn
         > send_ctl->life_loss_epoch_start_pn
         ? largest_pn - send_ctl->life_loss_epoch_start_pn : 0;
+    uint64_t life_short_loss_window = send_ctl->life_adaptive_profile_ready
+        ? send_ctl->life_short_loss_window : LOSS_EST_WD;
+    uint64_t life_long_loss_window = send_ctl->life_adaptive_profile_ready
+        ? send_ctl->life_long_loss_window : LONG_LOSS_EST_WD;
     xqc_usec_t last_recv_po_sent_time = 0;
     xqc_usec_t first_lost_sent_time = XQC_MAX_UINT64_VALUE;
     xqc_usec_t last_lost_sent_time = 0;
     if (loss_epoch_packets != 0) {
         long_loss_rate = 10000 * send_ctl->long_loss_pkt_num
-            / xqc_min(loss_epoch_packets, LONG_LOSS_EST_WD);
+            / xqc_min(loss_epoch_packets, life_long_loss_window);
     }
     xqc_list_for_each_safe(pos, next, &send_queue->sndq_unacked_packets[pns]) {
         po = xqc_list_entry(pos, xqc_packet_out_t, po_list);
@@ -1759,13 +2023,15 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
     }
 
     uint64_t loss_rate = 0;
-    if (!life_loss_quarantine && loss_epoch_packets > LOSS_EST_WD) {
-        send_ctl->loss_pkt_num -= remove_pkts_leq_number(&send_ctl->loss_pkt_list, largest_pn - LOSS_EST_WD);
-        if (largest_pn > LONG_LOSS_EST_WD) {
-            send_ctl->long_loss_pkt_num -= remove_pkts_leq_number(&send_ctl->long_loss_pkt_list, largest_pn - LONG_LOSS_EST_WD);
+    if (!life_loss_quarantine && loss_epoch_packets > life_short_loss_window) {
+        send_ctl->loss_pkt_num -= remove_pkts_leq_number(
+            &send_ctl->loss_pkt_list, largest_pn - life_short_loss_window);
+        if (largest_pn > life_long_loss_window) {
+            send_ctl->long_loss_pkt_num -= remove_pkts_leq_number(
+                &send_ctl->long_loss_pkt_list, largest_pn - life_long_loss_window);
         }
         xqc_usec_t cur_time = xqc_now();
-        loss_rate = 10000 * send_ctl->loss_pkt_num / LOSS_EST_WD;
+        loss_rate = 10000 * send_ctl->loss_pkt_num / life_short_loss_window;
         send_ctl->loss_rate_num = update_loss_rate_list(&send_ctl->loss_rate_list, loss_rate, send_ctl->loss_rate_num, MAX_LOSS_RATE_NUM);
         if (largest_pn > send_ctl->last_est_pn + LOSS_EST_PN_GAP || cur_time > send_ctl->last_est_time + LOSS_EST_TIME_GAP) {
             send_ctl->last_est_pn = largest_pn;
@@ -1802,8 +2068,12 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
             xqc_usec_t loss_span = last_lost_sent_time - first_lost_sent_time;
             xqc_usec_t mean_loss_interval = lost_n > 1
                 ? loss_span / (lost_n - 1) : XQC_MAX_UINT64_VALUE;
+            xqc_usec_t life_cluster_gap = send_ctl->life_adaptive_profile_ready
+                ? send_ctl->life_cluster_gap : XQC_LIFE_CLUSTER_GAP;
+            uint32_t life_cluster_min_lost = send_ctl->life_adaptive_profile_ready
+                ? send_ctl->life_cluster_min_lost : XQC_LIFE_CLUSTER_MIN_LOST;
             if (send_ctl->life_last_loss_time != 0
-                && now - send_ctl->life_last_loss_time <= XQC_LIFE_CLUSTER_GAP)
+                && now - send_ctl->life_last_loss_time <= life_cluster_gap)
             {
                 send_ctl->life_loss_burst_count += lost_n;
 
@@ -1818,12 +2088,24 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
                 ? send_ctl->life_base_rttvar : send_ctl->ctl_rttvar;
             xqc_bool_t rtt_rebase_active =
                 xqc_send_ctl_life_rtt_rebase_active(send_ctl);
+            xqc_bool_t transition_rearm_ready =
+                xqc_send_ctl_life_transition_rearm_ready(send_ctl, now);
+            xqc_usec_t life_delay_guard = send_ctl->life_adaptive_profile_ready
+                ? send_ctl->life_delay_guard : DELAY_OFFSET;
+            xqc_usec_t life_persistent_queue_guard =
+                send_ctl->life_adaptive_profile_ready
+                ? send_ctl->life_persistent_queue_guard
+                : XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
+            xqc_usec_t life_freeze_delay_guard =
+                send_ctl->life_adaptive_profile_ready
+                ? send_ctl->life_freeze_delay_guard
+                : XQC_LIFE_FREEZE_DELAY_GUARD;
             xqc_bool_t acc_queue = send_ctl->ctl_srtt
-                > life_base_rtt + DELAY_OFFSET;
+                > life_base_rtt + life_delay_guard;
             xqc_bool_t freeze_acc_queue = send_ctl->ctl_srtt
-                > life_base_rtt + XQC_LIFE_FREEZE_DELAY_GUARD;
+                > life_base_rtt + life_freeze_delay_guard;
             xqc_bool_t persistent_queue = send_ctl->ctl_srtt
-                > life_base_rtt + XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
+                > life_base_rtt + life_persistent_queue_guard;
             xqc_bool_t inc_delay = send_ctl->life_rtt_rise_count
                 >= XQC_LIFE_RTT_RISE_SAMPLES;
             xqc_bool_t queue_persisted =
@@ -1834,16 +2116,18 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
                 && !inc_delay
                 && life_base_rttvar <= XQC_LIFE_STABLE_RTTVAR;
             xqc_bool_t clustered_loss = send_ctl->life_loss_burst_count
-                    >= XQC_LIFE_CLUSTER_MIN_LOST
+                    >= life_cluster_min_lost
                 && mean_loss_interval <= XQC_LIFE_MAX_MEAN_LOSS_INTERVAL;
             xqc_bool_t short_loss_spike = long_loss_rate > 0
                 && loss_rate * XQC_LIFE_HANDOVER_RATIO_DEN
                     > long_loss_rate * XQC_LIFE_HANDOVER_RATIO_NUM;
             xqc_bool_t handover_signal = clustered_loss
                 && short_loss_spike
-                && stable_delay;
+                && stable_delay
+                && transition_rearm_ready
+                && !rtt_rebase_active;
             xqc_bool_t long_window_ready =
-                loss_epoch_packets > LONG_LOSS_EST_WD;
+                loss_epoch_packets > life_long_loss_window;
             xqc_bool_t high_loss = long_loss_rate > 0
                 && loss_rate > long_loss_rate + (long_loss_rate * XQC_LIFE_LOSS_SCALE
                     / (long_loss_rate + XQC_LIFE_LOSS_BIAS));
@@ -1864,16 +2148,20 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
                 send_ctl->life_loss_congestion_started_at != 0
                 && now >= send_ctl->life_loss_congestion_started_at
                           + XQC_LIFE_LOSS_CONFIRMATION_INTERVAL;
-            xqc_bool_t reduction_ready =
-                xqc_send_ctl_life_reduction_ready(send_ctl, now);
-            xqc_bool_t loss_congestion = raw_loss_congestion
+            xqc_bool_t loss_evidence = raw_loss_congestion
                 && loss_congestion_confirmed
-                && !send_ctl->life_loss_congestion_active
-                && reduction_ready;
-            xqc_bool_t delay_congestion = !rtt_rebase_active
+                && !send_ctl->life_loss_congestion_active;
+            xqc_bool_t queue_evidence = transition_rearm_ready
+                && !rtt_rebase_active
                 && acc_queue
-                && (inc_delay || queue_persisted)
-                && reduction_ready;
+                && (inc_delay || queue_persisted);
+            uint32_t evidence_score = (loss_evidence ? 1 : 0)
+                + (queue_evidence ? 1 : 0);
+            xqc_bool_t reduction_ready =
+                xqc_send_ctl_life_reduction_ready_with_evidence(
+                    send_ctl, now, evidence_score);
+            xqc_bool_t loss_congestion = loss_evidence && reduction_ready;
+            xqc_bool_t delay_congestion = queue_evidence && reduction_ready;
 
             if (clustered_loss || short_loss_spike) {
                 xqc_log(conn->log, XQC_LOG_DEBUG,
@@ -1932,13 +2220,14 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
                     xqc_log(conn->log, XQC_LOG_REPORT,
                         "|life_action:reduce|reason:%s|cwnd_before:%ui|"
                         "cwnd_after:%ui|srtt:%ui|minrtt:%ui|base_rtt:%ui|"
-                        "inc_delay:%d|",
+                        "inc_delay:%d|evidence_score:%ud|",
                         delay_congestion
                             ? (inc_delay ? "loss_with_queue"
                                          : "persistent_queue")
                             : "loss_trend",
                         cwnd_before, cwnd_after, send_ctl->ctl_srtt,
-                        send_ctl->ctl_minrtt, life_base_rtt, inc_delay);
+                        send_ctl->ctl_minrtt, life_base_rtt, inc_delay,
+                        evidence_score);
                 }
             }
         }
@@ -1985,20 +2274,34 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
     else if (is_life) {
         xqc_usec_t life_base_rtt = send_ctl->life_base_rtt != 0
             ? send_ctl->life_base_rtt : send_ctl->ctl_minrtt;
+        xqc_usec_t life_delay_guard = send_ctl->life_adaptive_profile_ready
+            ? send_ctl->life_delay_guard : DELAY_OFFSET;
+        xqc_usec_t life_persistent_queue_guard =
+            send_ctl->life_adaptive_profile_ready
+            ? send_ctl->life_persistent_queue_guard
+            : XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
         xqc_bool_t acc_queue = send_ctl->ctl_srtt
-            > life_base_rtt + DELAY_OFFSET;
+            > life_base_rtt + life_delay_guard;
         xqc_bool_t inc_delay = send_ctl->life_rtt_rise_count
             >= XQC_LIFE_RTT_RISE_SAMPLES;
         xqc_bool_t persistent_queue = send_ctl->ctl_srtt
-            > life_base_rtt + XQC_LIFE_PERSISTENT_QUEUE_DELAY_GUARD;
+            > life_base_rtt + life_persistent_queue_guard;
         xqc_bool_t queue_persisted = xqc_send_ctl_life_queue_persisted(
             send_ctl, persistent_queue, life_base_rtt, now);
+        xqc_bool_t transition_rearm_ready =
+            xqc_send_ctl_life_transition_rearm_ready(send_ctl, now);
+        xqc_bool_t queue_evidence = transition_rearm_ready
+            && !xqc_send_ctl_life_rtt_rebase_active(send_ctl)
+            && acc_queue
+            && (inc_delay || queue_persisted);
+        uint32_t evidence_score = queue_evidence
+            ? ((inc_delay && queue_persisted) ? 2 : 1) : 0;
 
         if (!send_ctl->life_loss_quarantine_active
             && !xqc_send_ctl_life_rtt_rebase_active(send_ctl)
-            && acc_queue
-            && (inc_delay || queue_persisted)
-            && xqc_send_ctl_life_reduction_ready(send_ctl, now))
+            && queue_evidence
+            && xqc_send_ctl_life_reduction_ready_with_evidence(
+                send_ctl, now, evidence_score))
         {
             uint64_t cwnd_before = send_ctl->ctl_cong_callback
                 ->xqc_cong_ctl_get_cwnd(send_ctl->ctl_cong);
@@ -2009,12 +2312,14 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
                 xqc_log(conn->log, XQC_LOG_REPORT,
                     "|life_action:reduce|reason:queue_only|cwnd_before:%ui|"
                     "cwnd_after:%ui|srtt:%ui|minrtt:%ui|base_rtt:%ui|"
-                    "inc_delay:%d|persistent_queue:%d|queue_persisted:%d|",
+                    "inc_delay:%d|persistent_queue:%d|queue_persisted:%d|"
+                    "evidence_score:%ud|",
                     cwnd_before, cwnd_after, send_ctl->ctl_srtt,
                     send_ctl->ctl_minrtt,
                     send_ctl->life_base_rtt != 0
                         ? send_ctl->life_base_rtt : send_ctl->ctl_minrtt,
-                    inc_delay, persistent_queue, queue_persisted);
+                    inc_delay, persistent_queue, queue_persisted,
+                    evidence_score);
                 send_ctl->life_last_reduction_time = now;
                 send_ctl->life_rtt_rise_count = 0;
             }
