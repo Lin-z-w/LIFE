@@ -1,0 +1,329 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 42d8f17..547596c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -293,6 +293,7 @@ endif()
+ set(
+     FEC_FRAMEWORK_SOURCE
+     "src/transport/xqc_fec.c"
++    "src/transport/xqc_sw_fec.c"
+     "src/transport/xqc_fec_scheme.c"
+     "src/transport/fec_schemes/xqc_galois_calculation.c"
+ )
+diff --git a/include/xquic/xquic.h b/include/xquic/xquic.h
+index ae15198..89504ad 100644
+--- a/include/xquic/xquic.h
++++ b/include/xquic/xquic.h
+@@ -892,6 +892,7 @@ typedef enum {
+     XQC_REED_SOLOMON_CODE  = 8,
+     XQC_XOR_CODE = 11,
+     XQC_PACKET_MASK_CODE = 12,
++    XQC_SLIDING_WINDOW_CODE = 13,
+ } xqc_fec_schemes_e;
+ 
+ typedef enum {
+diff --git a/src/transport/xqc_conn.c b/src/transport/xqc_conn.c
+index 8d8d20b..e453f86 100644
+--- a/src/transport/xqc_conn.c
++++ b/src/transport/xqc_conn.c
+@@ -29,6 +29,7 @@
+ #include "src/transport/xqc_datagram.h"
+ #include "src/transport/xqc_packet.h"
+ #include "src/transport/xqc_fec.h"
++#include "src/transport/xqc_sw_fec.h"
+ #include "src/transport/xqc_fec_scheme.h"
+ #include "src/tls/xqc_tls.h"
+ #include <inttypes.h>
+@@ -756,6 +757,7 @@ xqc_conn_create(xqc_engine_t *engine, xqc_cid_t *dcid, xqc_cid_t *scid,
+             xc->conn_settings.enable_encode_fec = 0;
+             xc->conn_settings.enable_decode_fec = 0;
+         }
++        xc->sw_fec_ctx = xqc_sw_fec_create();
+     }
+ 
+     if (xc->conn_settings.enable_encode_fec) {
+@@ -1412,6 +1414,29 @@ xqc_conn_destroy(xqc_connection_t *xc)
+     if (xc->fec_ctl) {
+         xqc_fec_ctl_destroy(xc->fec_ctl);
+     }
++    if (xc->sw_fec_ctx) {
++        if (xc->sw_fec_ctx->stat_src_protected > 0 || xc->sw_fec_ctx->stat_repair_recv > 0) {
++            xqc_log(xc->log, XQC_LOG_STATS,
++                    "|sw_fec_stats|type:%d|src:%ui|rep_tx:%ui|rep_rx:%ui|rec:%ui|rec_frm:%ui|arq_sup:%ui|grace:%ui|",
++                    xc->conn_type, xc->sw_fec_ctx->stat_src_protected,
++                    xc->sw_fec_ctx->stat_repair_sent, xc->sw_fec_ctx->stat_repair_recv,
++                    xc->sw_fec_ctx->stat_recovered_pkts, xc->sw_fec_ctx->stat_recovered_frames_sent,
++                    xc->sw_fec_ctx->stat_arq_suppressed, xc->sw_fec_ctx->stat_grace_deferred);
++            if (getenv("XQC_SW_FEC_STATS")) {
++                fprintf(stderr, "[SW_FEC_STATS] type=%d src=%llu rep_tx=%llu rep_rx=%llu rec=%llu rec_frm=%llu arq_sup=%llu grace=%llu\n",
++                        xc->conn_type,
++                        (unsigned long long)xc->sw_fec_ctx->stat_src_protected,
++                        (unsigned long long)xc->sw_fec_ctx->stat_repair_sent,
++                        (unsigned long long)xc->sw_fec_ctx->stat_repair_recv,
++                        (unsigned long long)xc->sw_fec_ctx->stat_recovered_pkts,
++                        (unsigned long long)xc->sw_fec_ctx->stat_recovered_frames_sent,
++                        (unsigned long long)xc->sw_fec_ctx->stat_arq_suppressed,
++                        (unsigned long long)xc->sw_fec_ctx->stat_grace_deferred);
++            }
++        }
++        xqc_sw_fec_destroy(xc->sw_fec_ctx);
++        xc->sw_fec_ctx = NULL;
++    }
+ #endif
+     /* free streams hash */
+     if (xc->streams_hash) {
+@@ -1843,6 +1868,16 @@ xqc_conn_schedule_packets(xqc_connection_t *conn,  xqc_list_head_t *head,
+ 
+ #ifdef XQC_ENABLE_FEC
+         if (conn->conn_settings.enable_encode_fec
++            && conn->conn_settings.fec_params.fec_encoder_scheme == XQC_SLIDING_WINDOW_CODE
++            && !(packet_out->po_frame_types & XQC_FRAME_BIT_SID
++                 || packet_out->po_frame_types & XQC_FRAME_BIT_REPAIR_SYMBOL))
++        {
++            insert_repair = XQC_FALSE;
++            ret = xqc_sw_fec_on_packet_send(conn, path, packet_out, &insert_repair);
++            if (ret == XQC_OK && insert_repair) {
++                next = pos->next;
++            }
++        } else if (conn->conn_settings.enable_encode_fec
+             && conn->conn_settings.fec_params.fec_encoder_scheme
+             && !(packet_out->po_frame_types & XQC_FRAME_BIT_SID
+                  || packet_out->po_frame_types & XQC_FRAME_BIT_REPAIR_SYMBOL))
+diff --git a/src/transport/xqc_conn.h b/src/transport/xqc_conn.h
+index 3083445..32ac257 100644
+--- a/src/transport/xqc_conn.h
++++ b/src/transport/xqc_conn.h
+@@ -452,6 +452,7 @@ struct xqc_connection_s {
+ 
+     /* for fec */
+     xqc_fec_ctl_t                  *fec_ctl;
++    struct xqc_sw_fec_ctx_s        *sw_fec_ctx;
+     uint32_t                        fec_neg_fail_reason;
+ 
+ 
+diff --git a/src/transport/xqc_fec.c b/src/transport/xqc_fec.c
+index 6dcbf0f..41b82c1 100644
+--- a/src/transport/xqc_fec.c
++++ b/src/transport/xqc_fec.c
+@@ -39,6 +39,8 @@ xqc_set_valid_encoder_scheme_cb(xqc_fec_code_callback_t *callback, xqc_int_t sch
+         callback->xqc_fec_encode = xqc_packet_mask_code_cb.xqc_fec_encode;
+         return XQC_OK;
+ #endif
++    case XQC_SLIDING_WINDOW_CODE:
++        return XQC_OK;
+     }
+ 
+     return -XQC_EFEC_SCHEME_ERROR;
+@@ -63,6 +65,8 @@ xqc_set_valid_decoder_scheme_cb(xqc_fec_code_callback_t *callback, xqc_int_t sch
+         callback->xqc_fec_decode_one = xqc_packet_mask_code_cb.xqc_fec_decode_one;
+         return XQC_OK;
+ #endif
++    case XQC_SLIDING_WINDOW_CODE:
++        return XQC_OK;
+     }
+ 
+     return -XQC_EFEC_SCHEME_ERROR;
+@@ -78,6 +82,8 @@ xqc_get_fec_scheme_str(xqc_fec_schemes_e scheme)
+         return "XOR";
+     case XQC_PACKET_MASK_CODE:
+         return "Packet-Mask";
++    case XQC_SLIDING_WINDOW_CODE:
++        return "Sliding-Window-LIFE";
+     default:
+         return "NO_FEC";
+     }
+@@ -145,6 +151,9 @@ xqc_set_fec_scheme(uint64_t in, xqc_fec_schemes_e *out)
+     case XQC_PACKET_MASK_CODE:
+         *out = XQC_PACKET_MASK_CODE;
+         return XQC_OK;
++    case XQC_SLIDING_WINDOW_CODE:
++        *out = XQC_SLIDING_WINDOW_CODE;
++        return XQC_OK;
+     default:
+         break;
+     }
+@@ -178,6 +187,10 @@ xqc_set_fec_schemes(const xqc_fec_schemes_e *schemes, xqc_int_t schemes_len,
+             fec_schemes_buff[j] = XQC_PACKET_MASK_CODE;
+             j++;
+             break;
++        case XQC_SLIDING_WINDOW_CODE:
++            fec_schemes_buff[j] = XQC_SLIDING_WINDOW_CODE;
++            j++;
++            break;
+         default:
+             break;
+         }
+diff --git a/src/transport/xqc_frame.c b/src/transport/xqc_frame.c
+index aaf0dd2..4533fc1 100644
+--- a/src/transport/xqc_frame.c
++++ b/src/transport/xqc_frame.c
+@@ -18,6 +18,7 @@
+ #include "src/transport/xqc_defs.h"
+ #include "src/transport/xqc_utils.h"
+ #include "src/tls/xqc_tls.h"
++#include "src/transport/xqc_sw_fec.h"
+ 
+ 
+ 
+@@ -377,6 +378,18 @@ xqc_process_frames(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
+                 return -XQC_EIGNORE_PKT;
+             }
+             break;
++
++        case XQC_FRAME_TYPE_SW_SID:
++            ret = xqc_sw_fec_process_sid_frame(conn, packet_in);
++            break;
++
++        case XQC_FRAME_TYPE_SW_REPAIR:
++            ret = xqc_sw_fec_process_repair_frame(conn, packet_in);
++            break;
++
++        case XQC_FRAME_TYPE_SW_RECOVERED:
++            ret = xqc_sw_fec_process_recovered_frame(conn, packet_in);
++            break;
+ #endif
+         default:
+             xqc_log(conn->log, XQC_LOG_ERROR, "|unknown frame type|");
+diff --git a/src/transport/xqc_packet_out.c b/src/transport/xqc_packet_out.c
+index b0dad16..afcc799 100644
+--- a/src/transport/xqc_packet_out.c
++++ b/src/transport/xqc_packet_out.c
+@@ -18,6 +18,7 @@
+ #include "src/transport/xqc_reinjection.h"
+ #include "src/transport/xqc_packet_out.h"
+ #include "src/transport/xqc_cid.h"
++#include "src/transport/xqc_sw_fec.h"
+ #include <aqclib_api.h>
+ 
+ xqc_packet_out_t *
+@@ -421,6 +422,11 @@ xqc_write_ack_to_one_packet(xqc_connection_t *conn, xqc_packet_out_t *packet_out
+     packet_out->po_ack_offset = packet_out->po_used_size;
+     packet_out->po_used_size += ret;
+     packet_out->po_largest_ack = largest_ack;
++#ifdef XQC_ENABLE_FEC
++    if (pns == XQC_PNS_APP_DATA && conn->sw_fec_ctx && conn->sw_fec_ctx->rec_q_cnt > 0) {
++        xqc_sw_fec_write_recovered_frame(conn, packet_out);
++    }
++#endif
+ 
+     packet_out->po_path_flag |= XQC_PATH_SPECIFIED_BY_ACK;
+     packet_out->po_path_id = path->path_id;
+@@ -1558,6 +1564,11 @@ xqc_write_ack_mp_to_one_packet(xqc_connection_t *conn, xqc_path_ctx_t *path,
+     packet_out->po_ack_offset = packet_out->po_used_size;
+     packet_out->po_used_size += ret;
+     packet_out->po_largest_ack = largest_ack;
++#ifdef XQC_ENABLE_FEC
++    if (pns == XQC_PNS_APP_DATA && conn->sw_fec_ctx && conn->sw_fec_ctx->rec_q_cnt > 0) {
++        xqc_sw_fec_write_recovered_frame(conn, packet_out);
++    }
++#endif
+ 
+     packet_out->po_path_flag |= XQC_PATH_SPECIFIED_BY_ACK;
+     packet_out->po_path_id = path->path_id;
+diff --git a/src/transport/xqc_packet_out.h b/src/transport/xqc_packet_out.h
+index 7ee0dac..9d07ee4 100644
+--- a/src/transport/xqc_packet_out.h
++++ b/src/transport/xqc_packet_out.h
+@@ -87,6 +87,10 @@ typedef struct xqc_packet_out_s {
+     xqc_po_stream_frame_t   po_stream_frames[XQC_MAX_STREAM_FRAME_IN_PO];
+     unsigned int            po_stream_frames_idx;
+     uint8_t                  po_stream_fec_blk_mode;
++#ifdef XQC_ENABLE_FEC
++    uint64_t                po_sw_fec_seq;
++    xqc_usec_t              po_sw_fec_grace_until;
++#endif
+ 
+     uint32_t                po_origin_ref_cnt;  /* reference count of original packet */
+     uint32_t                po_acked;
+diff --git a/src/transport/xqc_send_ctl.c b/src/transport/xqc_send_ctl.c
+index 47d1f4a..ae15d47 100644
+--- a/src/transport/xqc_send_ctl.c
++++ b/src/transport/xqc_send_ctl.c
+@@ -9,6 +9,7 @@
+ #include "src/congestion_control/xqc_bbr_common.h"
+ #include "src/transport/xqc_engine.h"
+ #include "src/transport/xqc_send_ctl.h"
++#include "src/transport/xqc_sw_fec.h"
+ #include "src/transport/xqc_pacing.h"
+ #include "src/transport/xqc_packet.h"
+ #include "src/transport/xqc_packet_out.h"
+@@ -1668,6 +1669,18 @@ xqc_send_ctl_detect_lost(xqc_send_ctl_t *send_ctl, xqc_send_queue_t *send_queue,
+ 			|| (lost_pn != XQC_MAX_UINT64_VALUE && po->po_pkt.pkt_num <= lost_pn))
+ 		{
+             if (po->po_flag & XQC_POF_IN_FLIGHT) {
++#ifdef XQC_ENABLE_FEC
++                if (pns == XQC_PNS_APP_DATA
++                    && xqc_sw_fec_should_defer_arq(conn, send_ctl, po, now))
++                {
++                    if (send_ctl->ctl_loss_time[pns] == 0
++                        || po->po_sw_fec_grace_until < send_ctl->ctl_loss_time[pns])
++                    {
++                        send_ctl->ctl_loss_time[pns] = po->po_sw_fec_grace_until;
++                    }
++                    continue;
++                }
++#endif
+ 
+                 /* reinjection */
+                 if (conn->enable_multipath
+diff --git a/xqperf/xqperf_client.c b/xqperf/xqperf_client.c
+index f81ffda..ee9b406 100644
+--- a/xqperf/xqperf_client.c
++++ b/xqperf/xqperf_client.c
+@@ -3947,6 +3947,9 @@ xqc_client_set_fec_scheme(uint64_t in, xqc_fec_schemes_e *out)
+     case XQC_PACKET_MASK_CODE:
+         *out = XQC_PACKET_MASK_CODE;
+         return XQC_OK;
++    case XQC_SLIDING_WINDOW_CODE:
++        *out = XQC_SLIDING_WINDOW_CODE;
++        return XQC_OK;
+     default:
+         break;
+     }
+@@ -4772,6 +4775,7 @@ int main(int argc, char *argv[]) {
+ 
+     if (g_enable_fec) {
+         xqc_fec_params_t fec_params;
++        memset(&fec_params, 0, sizeof(fec_params));
+         if (xqc_client_set_fec_scheme(fec_encoder_scheme, &fec_params.fec_encoder_schemes[0]) == XQC_OK) {
+             fec_params.fec_encoder_schemes_num = 1;
+             // limit repair number if fec scheme is xor
+@@ -4805,7 +4809,7 @@ int main(int argc, char *argv[]) {
+         conn_settings.close_dgram_redundancy = XQC_RED_SET_CLOSE;
+     }
+ 
+-    if (g_enable_fec) {
++    if (g_enable_fec && g_enable_multipath) {
+         conn_settings.scheduler_callback = xqc_backup_fec_scheduler_cb;
+     }
+ 
+diff --git a/xqperf/xqperf_server.c b/xqperf/xqperf_server.c
+index 63ec026..e290591 100644
+--- a/xqperf/xqperf_server.c
++++ b/xqperf/xqperf_server.c
+@@ -2483,20 +2483,20 @@ int main(int argc, char *argv[]) {
+         conn_settings.scheduler_callback = xqc_backup_scheduler_cb;
+     }
+ 
+-    if (g_enable_fec) {
++    if (g_enable_fec && g_enable_multipath) {
+         conn_settings.scheduler_callback = xqc_backup_fec_scheduler_cb;
+     }
+ 
+     if (g_enable_fec) {
+         xqc_fec_params_t fec_params;
+         memset(&fec_params, 0, sizeof(xqc_fec_params_t));
+-        xqc_fec_schemes_e fec_schemes[XQC_FEC_MAX_SCHEME_NUM] = {XQC_XOR_CODE, XQC_REED_SOLOMON_CODE, XQC_PACKET_MASK_CODE};
+-        for (xqc_int_t i = 0; i < 3; i++) {
++        xqc_fec_schemes_e fec_schemes[XQC_FEC_MAX_SCHEME_NUM] = {XQC_XOR_CODE, XQC_REED_SOLOMON_CODE, XQC_PACKET_MASK_CODE, XQC_SLIDING_WINDOW_CODE};
++        for (xqc_int_t i = 0; i < 4; i++) {
+             fec_params.fec_encoder_schemes[i] = fec_schemes[i];
+             fec_params.fec_decoder_schemes[i] = fec_schemes[i];
+         }
+-        fec_params.fec_encoder_schemes_num = 3;
+-        fec_params.fec_decoder_schemes_num = 3;
++        fec_params.fec_encoder_schemes_num = 4;
++        fec_params.fec_decoder_schemes_num = 4;
+         fec_params.fec_max_window_size = 8;
+         fec_params.fec_code_rate = 1;
+         fec_params.fec_max_symbol_num_per_block = 3;
