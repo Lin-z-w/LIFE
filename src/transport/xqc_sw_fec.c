@@ -115,13 +115,46 @@ xqc_sw_fec_life_repair_step(xqc_connection_t *conn, xqc_path_ctx_t *path,
         xqc_usec_t qdelay = (sctl->life_base_rtt > 0 && sctl->ctl_srtt > sctl->life_base_rtt)
                             ? (sctl->ctl_srtt - sctl->life_base_rtt) : 0;
 
-        /* PO (Persistent Overload) or bottleneck queue-buildup gate:
-         * Hard stop FEC whenever queue delay > 8ms or LIFE flags congestion,
-         * guaranteeing near-0% bandwidth tax on clean/saturated links. */
-        if (sctl->life_loss_congestion_active
-            || sctl->life_persistent_queue_started_at != 0
-            || qdelay > 8000)
+        /* Silence FEC during LIFE Freeze / RTT Rebase baseline probing so
+         * repair traffic cannot inflate the post-handover queue and poison base_rtt. */
+        if (sctl->life_rtt_rebase_started_at != 0
+            || sctl->life_loss_quarantine_active)
         {
+            return 0;
+        }
+
+        /* Hard PO (Persistent Overload) stop: always disable FEC on true congestion. */
+        if (sctl->life_loss_congestion_active
+            || sctl->life_persistent_queue_started_at != 0)
+        {
+            return 0;
+        }
+
+        /* PAS-LIFE coupling fix: during transition_rearm_pending (WAITING),
+         * base_rtt may be retained/stale, so do not let qdelay falsely disable FEC. */
+        if (sctl->life_transition_rearm_pending) {
+            if (is_tail_fin) {
+                *out_win_len = 8;
+                return 1;
+            }
+            *out_win_len = 10;
+            return 10; /* ~9% light protection during WAITING */
+        }
+
+        /* Regime-aware qdelay gate:
+         * - In SI rain-fade / micro-burst regime (>= 2% loss or burst >= 2),
+         *   relax qdelay gate to LIFE's own acc_queue guard (life_delay_guard, ~20ms)
+         *   so transient short-flow burst queueing does not shut off FEC prematurely.
+         * - In low-loss / clean regime, keep the tight 6-8ms gate for 0% bandwidth tax. */
+        xqc_bool_t si_rain_fade = (recent_loss >= 2.0 || sctl->life_loss_burst_count >= 2);
+        xqc_usec_t base_delay_guard = sctl->life_adaptive_profile_ready
+            ? sctl->life_delay_guard : (xqc_usec_t)DELAY_OFFSET;
+        xqc_usec_t fec_qdelay_gate = si_rain_fade
+            ? xqc_max(base_delay_guard, (xqc_usec_t)20000)
+            : (sctl->life_adaptive_profile_ready
+                ? xqc_max((xqc_usec_t)6000, base_delay_guard / 2)
+                : (xqc_usec_t)8000);
+        if (qdelay > fec_qdelay_gate) {
             return 0;
         }
 
